@@ -1,0 +1,37 @@
+<policies>
+  <!-- Diagnostics: proves the caller reached APIM through the private endpoint and shows the validated caller identity. -->
+  <inbound>
+    <base />
+    <return-response>
+      <set-status code="200" reason="OK" />
+      <set-header name="Content-Type" exists-action="override">
+        <value>application/json</value>
+      </set-header>
+      <set-body>@{
+        var pec = context.Request.PrivateEndpointConnection;
+        var token = (Jwt)context.Variables["callerToken"];
+        return new JObject(
+          new JProperty("service", context.Deployment.ServiceName),
+          new JProperty("region", context.Deployment.Region),
+          new JProperty("callerIp", context.Request.IpAddress),
+          new JProperty("viaPrivateEndpoint", pec != null),
+          new JProperty("privateEndpointConnection", pec != null ? pec.Name : ""),
+          new JProperty("privateEndpointGroupId", pec != null ? pec.GroupId : ""),
+          new JProperty("callerObjectId", token.Claims.GetValueOrDefault("oid", "")),
+          new JProperty("callerAppId", token.Claims.GetValueOrDefault("appid", token.Claims.GetValueOrDefault("azp", ""))),
+          new JProperty("tokenAudience", token.Claims.GetValueOrDefault("aud", "")),
+          new JProperty("utc", DateTime.UtcNow.ToString("o"))
+        ).ToString();
+      }</set-body>
+    </return-response>
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

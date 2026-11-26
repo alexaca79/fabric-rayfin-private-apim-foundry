@@ -1,0 +1,145 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "Rayfin Fabric gateway",
+    "version": "1.0.0",
+    "description": "Private API Management gateway to a Microsoft Fabric workspace that is protected by a workspace-level private link. Every operation is read-only."
+  },
+  "servers": [
+    {
+      "url": "__APIM_FABRIC_BASE_URL__"
+    }
+  ],
+  "paths": {
+    "/whoami": {
+      "get": {
+        "operationId": "getGatewayDiagnostics",
+        "summary": "Get gateway network diagnostics for this call.",
+        "description": "Returns how this request reached the API Management gateway: viaPrivateEndpoint, callerIp, privateEndpointConnection, and the caller identity (callerObjectId).",
+        "responses": {
+          "200": {
+            "description": "Gateway diagnostics.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sql/canary": {
+      "get": {
+        "operationId": "getCanaryCodeFromSql",
+        "summary": "Get the canary verification code from the lakehouse SQL table.",
+        "description": "Queries the canary table in the Fabric lakehouse SQL analytics endpoint and returns the verification code.",
+        "responses": {
+          "200": {
+            "description": "Canary query result with rows[0].code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/lakehouse/seed-file": {
+      "get": {
+        "operationId": "readLakehouseSeedFile",
+        "summary": "Read a seed file from the lakehouse Files area in OneLake.",
+        "description": "Reads Files/seed/{name} from the Fabric lakehouse through OneLake. Use name=canary.json to read the canary verification file.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "description": "Seed file name.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "canary.json",
+                "products.csv",
+                "sales.csv"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File content.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sql/products": {
+      "get": {
+        "operationId": "listProducts",
+        "summary": "List all products in the product catalog.",
+        "description": "Returns every product (id, name, category, unit price) from the lakehouse SQL analytics endpoint, plus rowCount.",
+        "responses": {
+          "200": {
+            "description": "Products with rowCount and rows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sql/sales-by-category": {
+      "get": {
+        "operationId": "getSalesByCategory",
+        "summary": "Get total units and revenue by product category.",
+        "description": "Aggregates sales by product category, ordered by revenue descending (the first row is the top category).",
+        "responses": {
+          "200": {
+            "description": "Category totals.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/items": {
+      "get": {
+        "operationId": "listWorkspaceItems",
+        "summary": "List the items in the Fabric workspace.",
+        "description": "Lists Fabric items (lakehouses, SQL endpoints, and so on) through the Fabric REST API private endpoint.",
+        "responses": {
+          "200": {
+            "description": "Workspace items.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

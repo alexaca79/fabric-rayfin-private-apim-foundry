@@ -1,0 +1,53 @@
+<policies>
+  <!--
+    API-level policy for the Rayfin Fabric gateway.
+    1. Only accept requests that arrive through the APIM inbound private endpoint.
+    2. Require a Microsoft Entra token for the gateway audience issued to an allowed managed identity
+       (the Foundry project identity or the in-VNet test runner). __ALLOWED_OBJECT_IDS__ is replaced at deployment time.
+    3. Strip the caller token before operations attach the APIM managed identity token for Fabric.
+  -->
+  <inbound>
+    <base />
+    <choose>
+      <when condition="@(context.Request.PrivateEndpointConnection == null)">
+        <return-response>
+          <set-status code="403" reason="Forbidden" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"This gateway only accepts traffic that arrives through its private endpoint."}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <validate-azure-ad-token tenant-id="{{tenant-id}}" header-name="Authorization" failed-validation-httpcode="401" failed-validation-error-message="A Microsoft Entra token for the Rayfin Fabric gateway audience is required." output-token-variable-name="callerToken">
+      <audiences>
+        <audience>{{gateway-audience}}</audience>
+        <audience>{{gateway-app-id}}</audience>
+      </audiences>
+      <required-claims>
+        <claim name="oid" match="any">
+__ALLOWED_OBJECT_IDS__
+        </claim>
+      </required-claims>
+    </validate-azure-ad-token>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <set-header name="x-rayfin-via-private-endpoint" exists-action="override">
+      <value>@((context.Request.PrivateEndpointConnection != null).ToString().ToLowerInvariant())</value>
+    </set-header>
+    <set-header name="x-rayfin-apim-region" exists-action="override">
+      <value>@(context.Deployment.Region)</value>
+    </set-header>
+  </outbound>
+  <on-error>
+    <base />
+    <set-header name="x-rayfin-error-source" exists-action="override">
+      <value>@(context.LastError.Source)</value>
+    </set-header>
+  </on-error>
+</policies>

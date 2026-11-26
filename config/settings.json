@@ -1,0 +1,38 @@
+{
+  "subscriptionId": null,
+  "location": "westus3",
+  "resourceGroupName": "rg-rayfin-fabric-pl-e2e",
+  "namePrefix": "rayfinpl",
+  "expiresInDays": 7,
+  "tags": {
+    "purpose": "rayfin-fabric-private-link-e2e"
+  },
+  "fabric": {
+    "capacityName": "your-fabric-f-sku-capacity",
+    "workspaceName": "rayfin-fabric-pl-e2e",
+    "lakehouseName": "lh_rayfin_pl",
+    "denyPublicAccess": true,
+    "publicAccessPropagationTimeoutMinutes": 40,
+    "bridgeCallerObjectIds": []
+  },
+  "network": {
+    "vnetAddressPrefix": "10.70.0.0/16"
+  },
+  "apim": {
+    "publisherName": "Rayfin private link test"
+  },
+  "foundry": {
+    "modelName": "gpt-5.4-nano",
+    "modelVersion": "2026-03-17",
+    "modelSkuName": "GlobalStandard",
+    "modelCapacity": 50,
+    "publicNetworkAccess": "Disabled"
+  },
+  "bridge": {
+    "workspaceName": "rayfin-apim-foundry-bridge",
+    "lakehouseName": "lh_rayfin_bridge",
+    "notebookName": "nb_rayfin_foundry_bridge",
+    "managedPrivateEndpointName": "mpe-apim-foundry-gateway",
+    "rayfinItemName": "rayfin-apim-foundry-bridge"
+  }
+}

@@ -1,0 +1,36 @@
+<policies>
+  <!-- Reads a seed file from the lakehouse through the OneLake DFS endpoint of the workspace private link. -->
+  <inbound>
+    <base />
+    <set-variable name="seedFileName" value="@(context.Request.Url.Query.GetValueOrDefault("name", ""))" />
+    <choose>
+      <when condition="@(!System.Text.RegularExpressions.Regex.IsMatch((string)context.Variables["seedFileName"], "^[A-Za-z0-9_-]{1,48}[.](json|csv)$"))">
+        <return-response>
+          <set-status code="400" reason="Bad Request" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"Query parameter 'name' must be a seed file name such as canary.json."}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <set-backend-service backend-id="onelake-dfs" />
+    <rewrite-uri template="@("/{{fabric-workspace-id}}/{{fabric-lakehouse-id}}/Files/seed/" + (string)context.Variables["seedFileName"])" copy-unmatched-params="false" />
+    <set-header name="x-ms-version" exists-action="override">
+      <value>2023-11-03</value>
+    </set-header>
+    <authentication-managed-identity resource="https://storage.azure.com/" client-id="{{apim-identity-client-id}}" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <set-header name="Content-Type" exists-action="override">
+      <value>@(((string)context.Variables["seedFileName"]).EndsWith(".json") ? "application/json" : "text/csv")</value>
+    </set-header>
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

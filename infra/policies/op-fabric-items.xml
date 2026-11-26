@@ -1,0 +1,37 @@
+<policies>
+  <!-- Lists workspace items through the Fabric REST API private endpoint and trims the payload for agent tool use. -->
+  <inbound>
+    <base />
+    <set-backend-service backend-id="fabric-api" />
+    <rewrite-uri template="/v1/workspaces/{{fabric-workspace-id}}/items" copy-unmatched-params="false" />
+    <authentication-managed-identity resource="https://api.fabric.microsoft.com" client-id="{{apim-identity-client-id}}" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <choose>
+      <when condition="@(context.Response.StatusCode == 200)">
+        <set-body>@{
+          var body = context.Response.Body.As<JObject>(preserveContent: true);
+          var items = new JArray();
+          foreach (var item in (JArray)body["value"])
+          {
+            items.Add(new JObject(
+              new JProperty("displayName", item["displayName"]),
+              new JProperty("type", item["type"]),
+              new JProperty("id", item["id"])));
+          }
+          return new JObject(
+            new JProperty("workspaceId", "{{fabric-workspace-id}}"),
+            new JProperty("itemCount", items.Count),
+            new JProperty("items", items)).ToString();
+        }</set-body>
+      </when>
+    </choose>
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

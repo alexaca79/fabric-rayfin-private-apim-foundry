@@ -1,0 +1,24 @@
+<policies>
+  <!--
+    Forwards to the private SQL API (App Service reached through its private endpoint), which queries the
+    Fabric SQL analytics endpoint over TDS through the workspace private endpoint.
+    __SQL_API_PATH__ is replaced at deployment time.
+  -->
+  <inbound>
+    <base />
+    <set-backend-service backend-id="sql-api" />
+    <rewrite-uri template="__SQL_API_PATH__" copy-unmatched-params="false" />
+    <set-header name="x-sqlapi-key" exists-action="override">
+      <value>{{sqlapi-key}}</value>
+    </set-header>
+  </inbound>
+  <backend>
+    <forward-request timeout="120" />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

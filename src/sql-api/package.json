@@ -1,0 +1,17 @@
+{
+  "name": "rayfin-fabric-sql-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private API that queries the Fabric lakehouse SQL analytics endpoint over TDS through the workspace-level private endpoint.",
+  "main": "server.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "tedious": "^20.4.0"
+  }
+}

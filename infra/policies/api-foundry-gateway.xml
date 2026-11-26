@@ -1,0 +1,54 @@
+<policies>
+  <!--
+    API-level policy for the Rayfin Foundry gateway.
+    1. Only accept requests that arrive through an APIM inbound private endpoint (the customer VNet endpoint or a
+       Fabric managed private endpoint).
+    2. Require a Microsoft Entra token issued to an allowed identity. Workload identities request the gateway audience;
+       Fabric notebooks can only mint Power BI audience tokens (notebookutils.credentials.getToken('pbi')), so that
+       audience is accepted too. __ALLOWED_OBJECT_IDS__ is replaced at deployment time.
+    3. Strip the caller token; operations call Foundry with the APIM managed identity.
+  -->
+  <inbound>
+    <base />
+    <choose>
+      <when condition="@(context.Request.PrivateEndpointConnection == null)">
+        <return-response>
+          <set-status code="403" reason="Forbidden" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"This gateway only accepts traffic that arrives through a private endpoint."}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <validate-azure-ad-token tenant-id="{{tenant-id}}" header-name="Authorization" failed-validation-httpcode="401" failed-validation-error-message="A Microsoft Entra token from an allowed identity is required." output-token-variable-name="callerToken">
+      <audiences>
+        <audience>{{gateway-audience}}</audience>
+        <audience>{{gateway-app-id}}</audience>
+        <audience>https://analysis.windows.net/powerbi/api</audience>
+        <audience>00000009-0000-0000-c000-000000000000</audience>
+      </audiences>
+      <required-claims>
+        <claim name="oid" match="any">
+__ALLOWED_OBJECT_IDS__
+        </claim>
+      </required-claims>
+    </validate-azure-ad-token>
+    <set-header name="Authorization" exists-action="delete" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <set-header name="x-rayfin-via-private-endpoint" exists-action="override">
+      <value>@((context.Request.PrivateEndpointConnection != null).ToString().ToLowerInvariant())</value>
+    </set-header>
+  </outbound>
+  <on-error>
+    <base />
+    <set-header name="x-rayfin-error-source" exists-action="override">
+      <value>@(context.LastError.Source)</value>
+    </set-header>
+  </on-error>
+</policies>

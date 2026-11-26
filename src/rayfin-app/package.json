@@ -1,0 +1,26 @@
+{
+  "name": "rayfin-apim-foundry-bridge",
+  "description": "Rayfin (Fabric Apps) sample that reaches a private APIM gateway in front of Microsoft Foundry through a Fabric managed private endpoint bridge.",
+  "license": "MIT",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "prebuild": "rayfin env --framework vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "dev": "rayfin dev",
+    "dev:frontend": "vite"
+  },
+  "dependencies": {
+    "@microsoft/rayfin-auth": "2.1.0",
+    "@microsoft/rayfin-auth-provider-fabric": "2.1.0",
+    "@microsoft/rayfin-client": "2.1.0",
+    "@microsoft/rayfin-functions": "2.1.0"
+  },
+  "devDependencies": {
+    "@microsoft/rayfin-cli": "2.1.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.2"
+  }
+}

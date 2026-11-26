@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rayfin private Foundry bridge</title>
+    <link rel="preload" href="/rayfin.config.json" as="fetch" crossorigin />
+    <style>
+      :root { font-family: 'Segoe UI', system-ui, sans-serif; color: #1b1b1b; background: #f7f7f9; }
+      main { max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+      h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+      p.lead { color: #555; margin-top: 0; }
+      section { background: #fff; border: 1px solid #e1e1e6; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+      textarea { width: 100%; min-height: 5rem; font: inherit; padding: 0.5rem; box-sizing: border-box; }
+      button { font: inherit; padding: 0.45rem 0.9rem; margin: 0.5rem 0.5rem 0 0; border-radius: 6px; border: 1px solid #0f6cbd; background: #0f6cbd; color: #fff; cursor: pointer; }
+      button.secondary { background: #fff; color: #0f6cbd; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      pre { background: #f3f3f6; padding: 0.75rem; border-radius: 6px; overflow: auto; font-size: 0.85rem; white-space: pre-wrap; }
+      .status { font-weight: 600; }
+      .ok { color: #107c10; }
+      .bad { color: #c50f1f; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Rayfin private Foundry bridge</h1>
+      <p class="lead">
+        Rayfin functions can't reach private endpoints, so this app runs a Fabric notebook that calls the private APIM
+        gateway through a managed private endpoint. APIM then calls Foundry through Foundry's private endpoint.
+      </p>
+      <section>
+        <div id="auth-status" class="status">Connecting to Fabric…</div>
+        <button id="sign-in" hidden>Sign in with Fabric</button>
+      </section>
+      <section>
+        <label for="prompt"><strong>Prompt</strong></label>
+        <textarea id="prompt">In one sentence, explain why a private endpoint keeps API traffic off the public internet.</textarea>
+        <button id="ask" disabled>Ask Foundry through the private bridge</button>
+        <button id="probe" class="secondary" disabled>Try a direct call to APIM (expected to fail)</button>
+        <div id="run-status" class="status"></div>
+        <pre id="output" hidden></pre>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

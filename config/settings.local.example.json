@@ -1,0 +1,8 @@
+{
+  "tags": {
+    "owner": "<your-alias>"
+  },
+  "fabric": {
+    "capacityName": "<your-fabric-f-sku-capacity>"
+  }
+}

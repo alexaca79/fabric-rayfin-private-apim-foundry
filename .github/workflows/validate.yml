@@ -1,0 +1,57 @@
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rayfin functions (npm ci and build)
+        working-directory: src/rayfin-app/rayfin/functions
+        run: |
+          npm ci --no-audit --no-fund
+          cp src/bridge-config.example.ts src/bridge-config.ts
+          npm run build
+
+      - name: Rayfin app (npm ci and typecheck)
+        working-directory: src/rayfin-app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+
+      - name: SQL API (npm ci)
+        working-directory: src/sql-api
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Bicep build
+        run: |
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/identities.bicep --stdout > /dev/null
+          az bicep build --file infra/runner/aci-runner.bicep --stdout > /dev/null
+
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Recurse -Include *.ps1, *.psm1 | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { $failed = $true; Write-Error -ErrorAction Continue "$($_.FullName):$($e.Extent.StartLineNumber) $($e.Message)" }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Python syntax
+        run: python3 -m py_compile tests/runner/vnet_tests.py src/agent/agent_test.py

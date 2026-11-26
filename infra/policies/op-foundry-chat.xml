@@ -1,0 +1,80 @@
+<policies>
+  <!--
+    POST /foundry/chat {"prompt": "..."}
+    Calls the Foundry model deployment (Azure OpenAI v1 chat completions) with the APIM managed identity. Foundry has public
+    network access disabled, so this only works because APIM's outbound VNet integration resolves the Foundry host to its
+    private endpoint. The response includes the gateway's view of the caller for end-to-end evidence.
+  -->
+  <inbound>
+    <base />
+    <set-variable name="prompt" value="@{
+      var body = context.Request.Body != null ? context.Request.Body.As<JObject>(preserveContent: true) : null;
+      return body != null && body["prompt"] != null ? (string)body["prompt"] : "";
+    }" />
+    <choose>
+      <when condition="@(string.IsNullOrWhiteSpace((string)context.Variables["prompt"]) || ((string)context.Variables["prompt"]).Length > 4000)">
+        <return-response>
+          <set-status code="400" reason="Bad Request" />
+          <set-header name="Content-Type" exists-action="override">
+            <value>application/json</value>
+          </set-header>
+          <set-body>{"error":"Send a JSON body with a 'prompt' string of 1 to 4000 characters."}</set-body>
+        </return-response>
+      </when>
+    </choose>
+    <set-backend-service backend-id="foundry-openai" />
+    <rewrite-uri template="/chat/completions" copy-unmatched-params="false" />
+    <set-header name="Content-Type" exists-action="override">
+      <value>application/json</value>
+    </set-header>
+    <set-body>@{
+      return new JObject(
+        new JProperty("model", "{{foundry-model-deployment}}"),
+        new JProperty("messages", new JArray(
+          new JObject(
+            new JProperty("role", "system"),
+            new JProperty("content", "You are a concise assistant for a Microsoft Fabric private networking test. Follow the user's formatting instructions exactly.")),
+          new JObject(
+            new JProperty("role", "user"),
+            new JProperty("content", (string)context.Variables["prompt"])))),
+        new JProperty("max_completion_tokens", 2048)
+      ).ToString();
+    }</set-body>
+    <authentication-managed-identity resource="https://cognitiveservices.azure.com" client-id="{{apim-identity-client-id}}" />
+  </inbound>
+  <backend>
+    <forward-request timeout="120" />
+  </backend>
+  <outbound>
+    <base />
+    <choose>
+      <when condition="@(context.Response.StatusCode == 200)">
+        <set-body>@{
+          var result = context.Response.Body.As<JObject>();
+          var pec = context.Request.PrivateEndpointConnection;
+          var token = (Jwt)context.Variables["callerToken"];
+          var choices = result["choices"] as JArray;
+          var answer = choices != null && choices.Count > 0 ? (string)choices[0]["message"]["content"] : "";
+          return new JObject(
+            new JProperty("answer", answer),
+            new JProperty("model", (string)result["model"]),
+            new JProperty("usage", result["usage"]),
+            new JProperty("gateway", new JObject(
+              new JProperty("service", context.Deployment.ServiceName),
+              new JProperty("region", context.Deployment.Region),
+              new JProperty("callerIp", context.Request.IpAddress),
+              new JProperty("viaPrivateEndpoint", pec != null),
+              new JProperty("privateEndpointConnection", pec != null ? pec.Name : ""),
+              new JProperty("callerObjectId", token.Claims.GetValueOrDefault("oid", "")),
+              new JProperty("tokenAudience", token.Claims.GetValueOrDefault("aud", "")),
+              new JProperty("foundryHost", "{{foundry-openai-host}}"),
+              new JProperty("utc", DateTime.UtcNow.ToString("o"))))
+          ).ToString();
+        }</set-body>
+      </when>
+    </choose>
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

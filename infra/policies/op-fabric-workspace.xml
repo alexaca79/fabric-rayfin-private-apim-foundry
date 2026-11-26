@@ -1,0 +1,18 @@
+<policies>
+  <!-- Fabric REST API (workspace-specific FQDN, resolved to the workspace private endpoint) using the APIM managed identity. -->
+  <inbound>
+    <base />
+    <set-backend-service backend-id="fabric-api" />
+    <rewrite-uri template="/v1/workspaces/{{fabric-workspace-id}}" copy-unmatched-params="false" />
+    <authentication-managed-identity resource="https://api.fabric.microsoft.com" client-id="{{apim-identity-client-id}}" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>
