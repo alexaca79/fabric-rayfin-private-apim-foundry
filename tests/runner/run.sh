@@ -20,6 +20,42 @@ log() {
   printf "========== %s ==========\n" "$1"
 }
 
+name_servers() {
+  local servers="" key value
+  if [[ -r /etc/resolv.conf ]]; then
+    while read -r key value _; do
+      if [[ "${key}" == "nameserver" ]]; then
+        servers+="${value} "
+      fi
+    done < /etc/resolv.conf
+  fi
+  echo "${servers% }"
+}
+
+resolves() {
+  python3 -c 'import socket, sys; socket.getaddrinfo(sys.argv[1], 443)' "$1" >/dev/null 2>&1
+}
+
+# ACI occasionally places a container group on a host where DNS never works. Detect that up front so the
+# orchestrator can retry in a new container group instead of reporting every test as failed.
+wait_for_dns() {
+  local hosts=("mcr.microsoft.com")
+  if [[ -n "${APIM_HOST:-}" ]]; then
+    hosts+=("${APIM_HOST}")
+  fi
+  local attempt host
+  for ((attempt = 1; attempt <= 12; attempt++)); do
+    for host in "${hosts[@]}"; do
+      if resolves "${host}"; then
+        echo "DNS: ${host} resolved on attempt ${attempt}"
+        return 0
+      fi
+    done
+    sleep 5
+  done
+  return 1
+}
+
 install_sqlcmd() {
   local archive="${WORK_DIR}/sqlcmd.tar.bz2"
   local url="https://github.com/microsoft/go-sqlcmd/releases/latest/download/sqlcmd-linux-amd64.tar.bz2"
@@ -62,6 +98,15 @@ main() {
   echo "UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "Host: $(cat /etc/hostname 2>/dev/null || true)"
   echo "Python: $(python3 --version 2>&1)"
+  echo "Name servers: $(name_servers)"
+
+  log "Checking DNS"
+  if ! wait_for_dns; then
+    echo "RESULT|VNET-00-runner-dns|FAIL|DNS doesn't work in this container: neither mcr.microsoft.com nor ${APIM_HOST:-the APIM host} resolved within 60 s (name servers: $(name_servers))"
+    log "Runner finished"
+    echo "RUNNER_DONE|$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    return 0
+  fi
 
   log "Installing go-sqlcmd"
   install_sqlcmd

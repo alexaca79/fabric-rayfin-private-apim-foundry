@@ -464,6 +464,46 @@ function Invoke-BridgeNotebook {
     }
 }
 
+function Stop-BridgeServer {
+    <#
+    .SYNOPSIS
+        Cancels any queued or running warm bridge server notebook run and waits until none is active.
+    .DESCRIPTION
+        Cancelling skips the server's final heartbeat, so the app sees the stale heartbeat and treats the bridge as
+        stopped. For a graceful stop, set the dbo.BridgeServers row to state 'Stopped' with reason 'stop-requested'
+        in the app's SQL database instead; the server finishes in-flight prompts and exits within a few seconds.
+    .OUTPUTS
+        The number of runs that were cancelled.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)][hashtable]$Bridge, [int]$TimeoutSeconds = 300)
+    $path = "workspaces/$($Bridge.workspaceId)/items/$($Bridge.serverNotebookId)/jobs/instances"
+    # The job instance list is paginated; follow continuation links only when they point back at the Fabric API.
+    $getActive = {
+        $runs = [System.Collections.Generic.List[object]]::new()
+        $next = $path
+        for ($page = 0; $next -and $page -lt 20; $page++) {
+            $content = (Invoke-FabricRequest -Method GET -Path $next -NoThrow).Content
+            foreach ($run in @($content.value)) { if ($run) { $runs.Add($run) } }
+            $next = if ([string]$content.continuationUri -like 'https://api.fabric.microsoft.com/v1/*') { $content.continuationUri } else { $null }
+        }
+        @($runs | Where-Object { $_.status -in 'NotStarted', 'InProgress' })
+    }
+    $active = @(& $getActive)
+    $cancelled = $active.Count
+    foreach ($run in $active) {
+        Invoke-FabricRequest -Method POST -Path "$path/$($run.id)/cancel" -NoThrow -NoWait | Out-Null
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($active.Count -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 10
+        $active = @(& $getActive)
+    }
+    if ($active.Count) { throw "Bridge server run $($active[0].id) is still $($active[0].status) after cancellation." }
+    return $cancelled
+}
+
 #endregion Bridge
 
 #region Test data
@@ -518,6 +558,6 @@ Export-ModuleMember -Function @(
     'Get-RayfinRepoRoot', 'Get-RayfinSettings', 'Get-RayfinStatePath', 'Get-RayfinState', 'Save-RayfinState', 'Update-RayfinState', 'Get-RayfinTags',
     'Invoke-AzCli', 'Invoke-AzJson', 'Get-AzAccessToken',
     'Invoke-FabricRequest', 'Wait-FabricOperation', 'Get-FabricWorkspaceHosts', 'Send-OneLakeFile',
-    'Read-OneLakeFile', 'Invoke-BridgeNotebook',
+    'Read-OneLakeFile', 'Invoke-BridgeNotebook', 'Stop-BridgeServer',
     'Get-RayfinExpectedValues', 'New-RayfinSecret'
 )

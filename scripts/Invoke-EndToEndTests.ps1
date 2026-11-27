@@ -14,8 +14,10 @@
     3. Private path (from an ACI runner inside the VNet): DNS, direct Fabric REST/OneLake/SQL through the
        workspace private endpoint, every APIM operation, and the Foundry agent calling APIM through its OpenAPI tool.
     4. Rayfin app: signs in to the deployed Fabric app (direct Entra token exchange), proves its functions can't reach
-       the APIM private endpoint directly, then runs the Fabric notebook bridge (managed private endpoint -> APIM ->
-       Foundry) through the Rayfin backend and verifies the answer, the private route, and the caller identity.
+       the APIM private endpoint directly, runs one Fabric notebook per request through the managed private endpoint,
+       and runs the warm SQL bridge: the app writes prompts straight to its SQL database, the always-on bridge
+       notebook answers them privately, and the test checks cold start, warm latency, parallel prompts, protected
+       answer fields, the heartbeat, and a graceful stop requested through SQL.
     Results are printed as a table and written to .state/results.
 .PARAMETER SkipPrivateRunner
     Skips the in-VNet runner (private path and agent tests).
@@ -26,7 +28,8 @@
 .PARAMETER KeepRunner
     Keeps the ACI container group after the run for troubleshooting.
 .PARAMETER SkipRayfin
-    Skips the Rayfin app tests. They need a Rayfin CLI sign-in (rayfin login) for the direct Entra token exchange.
+    Skips the Rayfin app tests. They need a Rayfin CLI sign-in (rayfin login) for the direct Entra token exchange, and
+    go-sqlcmd for the graceful-stop test.
 .EXAMPLE
     ./scripts/Invoke-EndToEndTests.ps1
 #>
@@ -275,27 +278,39 @@ function Test-IsPrivateIp {
 function Invoke-RayfinClient {
     <#
     .SYNOPSIS
-        Calls the deployed Rayfin functions through the Rayfin backend, the same path the app frontend uses.
+        Drives the deployed Rayfin app through the Rayfin backend, the same path the app frontend uses.
     .DESCRIPTION
         Runs src/rayfin-app/scripts/invoke-bridge.mjs, which exchanges a delegated Entra token (Item.Execute.All, taken
-        from the Rayfin CLI sign-in cache) for a Rayfin session, calls probeDirectApim and startFoundryBridge, and polls
-        getFoundryBridgeResult. Returns the JSON events keyed by type (poll events are collected in a list).
+        from the Rayfin CLI sign-in cache) for a Rayfin session, probes APIM directly, runs one notebook per request
+        (startFoundryBridge and getFoundryBridgeResult), and runs the warm SQL bridge (FoundryRequest rows written
+        directly through the Rayfin data API plus ensureBridgeServer). Returns the JSON events: poll and sql-result
+        events are collected in lists, sql-state events are keyed by when (before or after), and the rest by type.
     #>
     [CmdletBinding()]
     [OutputType([hashtable])]
     param(
         [Parameter(Mandatory)][hashtable]$State,
-        [Parameter(Mandatory)][string]$Prompt,
-        [int]$TimeoutSeconds = 1500
+        [Parameter(Mandatory)][string]$Nonce,
+        [int]$TimeoutSeconds = 1500,
+        [int]$WarmRequests = 3,
+        [int]$ParallelRequests = 5
     )
     $appRoot = Join-Path (Get-RayfinRepoRoot) 'src/rayfin-app'
     $variables = @{
         RAYFIN_API_URL         = $State.rayfin.apiUrl
         RAYFIN_PUBLISHABLE_KEY = $State.rayfin.publishableKey
-        BRIDGE_PROMPT          = $Prompt
+        BRIDGE_NONCE           = $Nonce
+        BRIDGE_MODE            = 'all'
         BRIDGE_TIMEOUT_SECONDS = [string]$TimeoutSeconds
+        SQL_WARM_REQUESTS      = [string]$WarmRequests
+        SQL_PARALLEL_REQUESTS  = [string]$ParallelRequests
     }
-    $events = @{ poll = [System.Collections.Generic.List[object]]::new(); log = [System.Collections.Generic.List[string]]::new() }
+    $events = @{
+        poll      = [System.Collections.Generic.List[object]]::new()
+        sqlResult = [System.Collections.Generic.List[object]]::new()
+        sqlState  = @{}
+        log       = [System.Collections.Generic.List[string]]::new()
+    }
     try {
         foreach ($name in $variables.Keys) { Set-Item -Path "Env:$name" -Value $variables[$name] }
         Push-Location $appRoot
@@ -309,31 +324,82 @@ function Invoke-RayfinClient {
     foreach ($line in @($output | ForEach-Object { [string]$_ })) {
         $parsed = $null
         if ($line.StartsWith('{')) { try { $parsed = $line | ConvertFrom-Json -AsHashtable -Depth 40 } catch { $parsed = $null } }
-        if ($parsed -and $parsed.type) {
-            if ($parsed.type -eq 'poll') {
-                $events.poll.Add($parsed)
-                Write-Info "Bridge job: $($parsed.jobStatus) ($($parsed.elapsedSeconds) s)"
-            }
-            else { $events[$parsed.type] = $parsed }
-        }
-        else {
-            $events.log.Add($line)
+        if (-not $parsed -or -not $parsed.type) { $events.log.Add($line); continue }
+        switch ($parsed.type) {
+            'poll' { $events.poll.Add($parsed); Write-Info "Bridge job: $($parsed.jobStatus) ($($parsed.elapsedSeconds) s)" }
+            'sql-result' { $events.sqlResult.Add($parsed); Write-Info "SQL bridge $($parsed.phase): $($parsed.row.status) in $([math]::Round($parsed.elapsedMs / 1000, 1)) s" }
+            'sql-state' { $events.sqlState[$parsed.when] = $parsed.server }
+            default { $events[$parsed.type] = $parsed }
         }
     }
     return $events
+}
+
+function Invoke-AppSql {
+    <#
+    .SYNOPSIS
+        Runs T-SQL against the Rayfin app's SQL database with go-sqlcmd and the Azure CLI sign-in.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Query)
+    $database = $State.rayfin.sqlDatabase
+    $output = & sqlcmd -S "$($database.serverFqdn),1433" -d $database.databaseName --authentication-method ActiveDirectoryAzCli -Q "SET NOCOUNT ON; $Query" -h -1 -W -l 60 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "sqlcmd failed: $output" }
+    return $output.Trim()
+}
+
+function Test-GatewayEvidence {
+    <#
+    .SYNOPSIS
+        Checks that a bridge call stayed private: APIM resolved to a private address, the call arrived through the
+        bridge workspace's managed private endpoint, and the caller IP is outside the customer VNet.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)]$Addresses, [Parameter(Mandatory)]$Gateway)
+    $dnsPrivate = @($Addresses).Count -gt 0 -and -not (@($Addresses) | Where-Object { -not (Test-IsPrivateIp -Ip $_) })
+    $callerOutsideVnet = -not (Test-IpInCidr -Ip ([string]$Gateway.callerIp) -Cidr $State.infra.network.vnetAddressPrefix)
+    $viaFabricMpe = $Gateway.viaPrivateEndpoint -eq $true -and $Gateway.privateEndpointConnection -eq $State.bridge.apimConnectionName
+    return @{
+        ok     = $dnsPrivate -and $viaFabricMpe -and $callerOutsideVnet
+        detail = "resolved APIM to $(@($Addresses) -join ','); APIM saw connection $($Gateway.privateEndpointConnection) from $($Gateway.callerIp), viaPrivateEndpoint=$($Gateway.viaPrivateEndpoint)"
+    }
+}
+
+function ConvertTo-UtcDate {
+    <#
+    .SYNOPSIS
+        Converts a timestamp from the Rayfin data API (SQL datetime2, stored in UTC) to a UTC DateTime.
+    #>
+    [CmdletBinding()]
+    [OutputType([datetime])]
+    param($Value)
+    if ($Value -is [datetime]) {
+        if ($Value.Kind -eq [DateTimeKind]::Local) { return $Value.ToUniversalTime() }
+        return [datetime]::SpecifyKind($Value, [DateTimeKind]::Utc)
+    }
+    if ($Value) {
+        $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+        return [datetime]::Parse([string]$Value, [cultureinfo]::InvariantCulture, $styles)
+    }
+    return $null
 }
 
 function Invoke-RayfinTests {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Settings, [Parameter(Mandatory)][hashtable]$State)
     Write-Step 'Rayfin app (Fabric Apps functions) to the private APIM Foundry gateway'
-    if (-not $State.rayfin -or -not $State.bridge -or -not $State.rayfin.apiUrl) {
+    if (-not $State.rayfin -or -not $State.bridge -or -not $State.rayfin.apiUrl -or -not $State.bridge.serverNotebookId) {
         Add-Result -Id 'RAYFIN-00-deployed' -Status 'SKIP' -Detail 'Rayfin bridge app is not deployed (Deploy-FabricBridge.ps1, Deploy-RayfinApp.ps1)' -Path 'rayfin-app'
         return
     }
-    $vnetPrefix = $State.infra.network.vnetAddressPrefix
+    # Start from a stopped bridge server, so the first warm-bridge request measures a cold start.
+    $cancelled = Stop-BridgeServer -Bridge $State.bridge
+    if ($cancelled) { Write-Info "Stopped $cancelled running bridge server run(s) before the test" }
+
     $nonce = "RAYFIN-APP-$(New-RayfinSecret -Length 8)".ToUpperInvariant()
-    $run = Invoke-RayfinClient -State $State -Prompt "Reply with exactly this text and nothing else: $nonce"
+    $run = Invoke-RayfinClient -State $State -Nonce $nonce
 
     $signin = $run.signin
     if (-not $signin -or -not $signin.authenticated) {
@@ -343,7 +409,7 @@ function Invoke-RayfinTests {
         return
     }
     Add-Result -Id 'RAYFIN-01-rayfin-session' -Status 'PASS' -Path 'rayfin-app' `
-        -Detail "Exchanged a delegated Entra token ($($signin.tokenSource), aud $($signin.token.aud), Item.Execute.All=$($signin.token.hasItemExecuteAll)) for a Rayfin session; functions are called through the Rayfin backend like the app frontend"
+        -Detail "Exchanged a delegated Entra token ($($signin.tokenSource), aud $($signin.token.aud), Item.Execute.All=$($signin.token.hasItemExecuteAll)) for a Rayfin session; functions and data are called through the Rayfin backend like the app frontend"
 
     $o = $run.probe.output
     if ($o) {
@@ -356,39 +422,112 @@ function Invoke-RayfinTests {
         Add-Result -Id 'RAYFIN-02-direct-call-blocked' -Status 'FAIL' -Detail "probeDirectApim returned no output: $($run.error | ConvertTo-Json -Depth 5 -Compress)" -Path 'rayfin-app'
     }
 
+    # One notebook run per request.
+    $notebookNonce = "$nonce-NB"
     $s = $run.start.output
     if (-not $s.jobInstanceId) {
         $startDetail = if ($run.start) { $run.start } else { $run.error }
         Add-Result -Id 'RAYFIN-03-start-bridge' -Status 'FAIL' -Detail "startFoundryBridge failed: $($startDetail | ConvertTo-Json -Depth 5 -Compress)" -Path 'rayfin-app'
+    }
+    else {
+        Add-Result -Id 'RAYFIN-03-start-bridge' -Status 'PASS' -Path 'rayfin-app' `
+            -Detail "startFoundryBridge ran notebook job $($s.jobInstanceId) as the Rayfin app identity, the app item owner (request $($s.requestId))"
+
+        $poll = $run.result.output
+        $elapsed = if ($run.result) { $run.result.elapsedSeconds } elseif ($run.timeout) { $run.timeout.elapsedSeconds } else { 'unknown' }
+        $result = $poll.result
+        $answer = [string]$result.response.answer
+        if (-not $run.result -or $poll.status -ne 'Completed' -or $result.status -ne 'Succeeded' -or $answer -notmatch [regex]::Escape($notebookNonce)) {
+            $failure = if ($run.result) { $poll } elseif ($run.timeout) { $run.timeout } else { $run.error }
+            Add-Result -Id 'RAYFIN-04-bridge-answer' -Status 'FAIL' -Detail "After $elapsed s: $($failure | ConvertTo-Json -Depth 8 -Compress)" -Path 'rayfin-app'
+        }
+        else {
+            Add-Result -Id 'RAYFIN-04-bridge-answer' -Status 'PASS' -Path 'rayfin-app' `
+                -Detail "getFoundryBridgeResult returned Foundry's answer '$answer' after $elapsed s (model $($result.response.model))"
+
+            $gateway = $result.response.gateway
+            $evidence = Test-GatewayEvidence -State $State -Addresses $result.dns.addresses -Gateway $gateway
+            Add-Result -Id 'RAYFIN-05-bridge-used-fabric-managed-private-endpoint' -Status ($evidence.ok ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+                -Detail "Notebook $($evidence.detail)"
+
+            # Rayfin functions call external resources as the app identity (the app item owner), not the signed-in user.
+            $owner = if ($State.rayfin.ownerObjectId) { $State.rayfin.ownerObjectId } else { (Invoke-AzCli -Arguments @('ad', 'signed-in-user', 'show', '--query', 'id', '--output', 'tsv')).Trim() }
+            $identityOk = $gateway.callerObjectId -eq $owner -and $gateway.tokenAudience -match 'analysis.windows.net/powerbi/api|00000009-0000-0000-c000-000000000000'
+            Add-Result -Id 'RAYFIN-06-bridge-identity' -Status ($identityOk ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+                -Detail "APIM validated a token for the Rayfin app identity (app item owner match=$($gateway.callerObjectId -eq $owner), aud $($gateway.tokenAudience)); signed-in user is the owner=$($signin.token.oid -eq $owner); APIM called Foundry $($gateway.foundryHost) with its managed identity"
+        }
+    }
+
+    # Warm SQL bridge: the app writes prompts straight to its SQL database; the always-on notebook answers them.
+    $sqlResults = @($run.sqlResult)
+    $answered = { param($r) $r.row -and $r.row.status -eq 'Completed' -and [string]$r.row.answer -match [regex]::Escape([string]$r.expected) }
+    $seconds = { param($r) [math]::Round($r.elapsedMs / 1000, 1) }
+    $first = $sqlResults | Where-Object phase -eq 'first' | Select-Object -First 1
+    if (-not $first) {
+        Add-Result -Id 'RAYFIN-07-sql-direct-write' -Status 'FAIL' -Path 'rayfin-app' -Detail "The warm SQL bridge didn't run: $(($run.error ?? @{ log = ($run.log | Select-Object -Last 5) }) | ConvertTo-Json -Depth 5 -Compress)"
         return
     }
-    Add-Result -Id 'RAYFIN-03-start-bridge' -Status 'PASS' -Path 'rayfin-app' `
-        -Detail "startFoundryBridge ran notebook job $($s.jobInstanceId) as the Rayfin app identity, the app item owner (request $($s.requestId))"
+    Add-Result -Id 'RAYFIN-07-sql-direct-write' -Status ($first.row ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "The app wrote the prompt straight to its SQL database (FoundryRequest create through the Rayfin data API, $($first.createMs) ms) and read the row back under the owner-only row policy"
 
-    $poll = $run.result.output
-    $elapsed = if ($run.result) { $run.result.elapsedSeconds } elseif ($run.timeout) { $run.timeout.elapsedSeconds } else { 'unknown' }
-    $result = $poll.result
-    $answer = [string]$result.response.answer
-    if (-not $run.result -or $poll.status -ne 'Completed' -or $result.status -ne 'Succeeded' -or $answer -notmatch [regex]::Escape($nonce)) {
-        $failure = if ($run.result) { $poll } elseif ($run.timeout) { $run.timeout } else { $run.error }
-        Add-Result -Id 'RAYFIN-04-bridge-answer' -Status 'FAIL' -Detail "After $elapsed s: $($failure | ConvertTo-Json -Depth 8 -Compress)" -Path 'rayfin-app'
-        return
+    $coldOk = & $answered $first
+    $startedServer = if ($first.startedServer) { "started the bridge server notebook (run $($first.firstEnsure.jobInstanceId))" } else { "found the bridge server $($first.firstEnsure.state)" }
+    Add-Result -Id 'RAYFIN-08-sql-bridge-cold-start' -Status ($coldOk ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "ensureBridgeServer $startedServer; the first answer '$($first.row.answer)' arrived after $(& $seconds $first) s, including the notebook start ($($first.ensureCalls) ensureBridgeServer call(s))"
+
+    if ($first.row.gateway) {
+        $gateway = $first.row.gateway | ConvertFrom-Json -AsHashtable -Depth 20
+        $evidence = Test-GatewayEvidence -State $State -Addresses $gateway.dns -Gateway $gateway
+        Add-Result -Id 'RAYFIN-09-sql-bridge-private-path' -Status ($evidence.ok ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+            -Detail "Bridge server $($evidence.detail); token aud $($gateway.tokenAudience), model $($gateway.model), APIM and Foundry took $($gateway.gatewaySeconds) s"
     }
-    Add-Result -Id 'RAYFIN-04-bridge-answer' -Status 'PASS' -Path 'rayfin-app' `
-        -Detail "getFoundryBridgeResult returned Foundry's answer '$answer' after $elapsed s (model $($result.response.model))"
+    else {
+        Add-Result -Id 'RAYFIN-09-sql-bridge-private-path' -Status 'FAIL' -Path 'rayfin-app' -Detail "No gateway evidence on the row: $($first.row | ConvertTo-Json -Depth 5 -Compress)"
+    }
 
-    $gateway = $result.response.gateway
-    $dnsPrivate = @($result.dns.addresses).Count -gt 0 -and -not (@($result.dns.addresses) | Where-Object { -not (Test-IsPrivateIp -Ip $_) })
-    $callerOutsideVnet = -not (Test-IpInCidr -Ip ([string]$gateway.callerIp) -Cidr $vnetPrefix)
-    $viaFabricMpe = $gateway.viaPrivateEndpoint -eq $true -and $gateway.privateEndpointConnection -eq $State.bridge.apimConnectionName
-    Add-Result -Id 'RAYFIN-05-bridge-used-fabric-managed-private-endpoint' -Status (($dnsPrivate -and $viaFabricMpe -and $callerOutsideVnet) ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
-        -Detail "Notebook resolved $($result.dns.host) to $(@($result.dns.addresses) -join ',') (Fabric managed VNet); APIM saw connection $($gateway.privateEndpointConnection) from $($gateway.callerIp), viaPrivateEndpoint=$($gateway.viaPrivateEndpoint)"
+    $warm = @($sqlResults | Where-Object phase -eq 'warm')
+    $warmOk = $warm.Count -gt 0 -and -not ($warm | Where-Object { -not (& $answered $_) })
+    $warmTimes = $warm | ForEach-Object { & $seconds $_ }
+    $warmMax = ($warmTimes | Measure-Object -Maximum).Maximum
+    Add-Result -Id 'RAYFIN-10-sql-bridge-warm-latency' -Status (($warmOk -and $warmMax -lt 20) ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "$($warm.Count) sequential prompts answered in $($warmTimes -join ', ') s end to end (create row, ensureBridgeServer, poll the row every second)"
 
-    # Rayfin functions call external resources as the app identity (the app item owner), not the signed-in user.
-    $owner = if ($State.rayfin.ownerObjectId) { $State.rayfin.ownerObjectId } else { (Invoke-AzCli -Arguments @('ad', 'signed-in-user', 'show', '--query', 'id', '--output', 'tsv')).Trim() }
-    $identityOk = $gateway.callerObjectId -eq $owner -and $gateway.tokenAudience -match 'analysis.windows.net/powerbi/api|00000009-0000-0000-c000-000000000000'
-    Add-Result -Id 'RAYFIN-06-bridge-identity' -Status ($identityOk ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
-        -Detail "APIM validated a token for the Rayfin app identity (app item owner match=$($gateway.callerObjectId -eq $owner), aud $($gateway.tokenAudience)); signed-in user is the owner=$($signin.token.oid -eq $owner); APIM called Foundry $($gateway.foundryHost) with its managed identity"
+    $parallel = @($sqlResults | Where-Object phase -eq 'parallel')
+    $parallelOk = $parallel.Count -gt 0 -and -not ($parallel | Where-Object { -not (& $answered $_) })
+    Add-Result -Id 'RAYFIN-11-sql-bridge-parallel' -Status ($parallelOk ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "$($parallel.Count) prompts sent at once were all answered; the batch took $([math]::Round($run.'sql-parallel'.batchMs / 1000, 1)) s ($(($parallel | ForEach-Object { & $seconds $_ }) -join ', ') s each)"
+
+    $spoof = $run.'sql-spoof'
+    $protected = $spoof -and ($spoof.rejected -or $spoof.storedAnswer -ne 'SPOOFED-ANSWER')
+    Add-Result -Id 'RAYFIN-12-sql-answer-fields-protected' -Status ($protected ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "Creating a row with status Completed and an answer as the signed-in user was $($spoof.rejected ? "rejected by the data API ($($spoof.message))" : "accepted with stored answer '$($spoof.storedAnswer)'")"
+
+    $server = $run.sqlState.after
+    $lastBeat = ConvertTo-UtcDate -Value $server.lastBeatAt
+    $beatAge = if ($lastBeat) { [int]((Get-Date).ToUniversalTime() - $lastBeat).TotalSeconds } else { $null }
+    $expectedRun = [string]$first.firstEnsure.jobInstanceId
+    $sameRun = $expectedRun -and [string]$server.jobInstanceId -eq $expectedRun
+    Add-Result -Id 'RAYFIN-13-sql-bridge-heartbeat' -Status (($server.state -eq 'Running' -and $null -ne $beatAge -and $beatAge -lt 60 -and $sameRun) ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+        -Detail "The app read the BridgeServer heartbeat through the data API: state $($server.state), job instance $($server.jobInstanceId) (the run ensureBridgeServer reported: $sameRun), $($server.processed) processed, last heartbeat $beatAge s ago, runtime $($server.runtime)"
+
+    # Graceful stop: write the stop request straight to SQL; the server finishes in-flight prompts and exits.
+    if (Get-Command sqlcmd -ErrorAction SilentlyContinue) {
+        Invoke-AppSql -State $State -Query "UPDATE dbo.BridgeServers SET state = N'Stopped', reason = N'stop-requested' WHERE id = '00000000-0000-0000-0000-000000000001';" | Out-Null
+        $stopStarted = Get-Date
+        $final = ''
+        while (((Get-Date) - $stopStarted).TotalSeconds -lt 120) {
+            Start-Sleep -Seconds 5
+            $final = Invoke-AppSql -State $State -Query "SELECT state + '|' + ISNULL(reason, '') + '|' + CAST(processed AS nvarchar(10)) FROM dbo.BridgeServers WHERE id = '00000000-0000-0000-0000-000000000001';"
+            if ($final -match '^Stopped\|stopped-by-request') { break }
+        }
+        $stopped = $final -match '^Stopped\|stopped-by-request'
+        Add-Result -Id 'RAYFIN-14-sql-bridge-graceful-stop' -Status ($stopped ? 'PASS' : 'FAIL') -Path 'rayfin-app' `
+            -Detail "A stop request written to dbo.BridgeServers stopped the server in $([int]((Get-Date) - $stopStarted).TotalSeconds) s (final heartbeat: $final)"
+    }
+    else {
+        Add-Result -Id 'RAYFIN-14-sql-bridge-graceful-stop' -Status 'SKIP' -Path 'rayfin-app' -Detail 'go-sqlcmd is not installed locally; the bridge server was cancelled through the job API instead'
+    }
+    Stop-BridgeServer -Bridge $State.bridge | Out-Null
 }
 
 function Invoke-PrivateRunner {
@@ -399,8 +538,6 @@ function Invoke-PrivateRunner {
     $rg = $Settings.resourceGroupName
     $infra = $State.infra
     $fabric = $State.fabric
-    $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
-    $name = "aci-rayfin-runner-$stamp"
 
     $fileMap = [ordered]@{
         'run.sh'                     = 'tests/runner/run.sh'
@@ -446,64 +583,76 @@ function Invoke-PrivateRunner {
         RUN_AGENT_TESTS               = (-not $NoAgent).ToString().ToLowerInvariant()
     }
 
-    $paramsPath = Join-Path (Split-Path -Parent (Get-RayfinStatePath)) 'runner.parameters.json'
-    @{
-        '$schema'      = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
-        contentVersion = '1.0.0.0'
-        parameters     = @{
-            name        = @{ value = $name }
-            location    = @{ value = $Settings.location }
-            tags        = @{ value = (Get-RayfinTags -Settings $Settings) }
-            identityId  = @{ value = $State.identities.runner.id }
-            subnetId    = @{ value = $infra.network.subnetIds.runner }
-            files       = @{ value = $files }
-            environment = @{ value = $environment }
-        }
-    } | ConvertTo-Json -Depth 10 | Set-Content -Path $paramsPath -Encoding utf8NoBOM
-
-    Write-Info "Starting $name in snet-runner"
-    try {
-        Invoke-AzJson -Arguments @(
-            'deployment', 'group', 'create', '--resource-group', $rg, '--name', "rayfin-runner-$stamp",
-            '--template-file', (Join-Path $repoRoot 'infra/runner/aci-runner.bicep'), '--parameters', "@$paramsPath"
-        ) | Out-Null
-    }
-    finally {
-        Remove-Item -Path $paramsPath -Force -ErrorAction SilentlyContinue
-    }
-
-    $deadline = (Get-Date).AddMinutes(25)
-    do {
-        Start-Sleep -Seconds 20
-        $container = Invoke-AzJson -Arguments @('container', 'show', '--resource-group', $rg, '--name', $name)
-        $current = $container.containers[0].instanceView.currentState
-        Write-Info "Runner state: $($current.state) $($current.detailStatus)"
-    } while ($current.state -ne 'Terminated' -and (Get-Date) -lt $deadline)
-
-    $logs = Invoke-AzCli -Arguments @('container', 'logs', '--resource-group', $rg, '--name', $name)
     $resultsDir = Join-Path (Split-Path -Parent (Get-RayfinStatePath)) 'results'
     New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
-    $logPath = Join-Path $resultsDir "runner-$stamp.log"
-    $logs | Set-Content -Path $logPath -Encoding utf8NoBOM
-    Write-Info "Runner log: $logPath"
+    $maxAttempts = 2
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+        $name = "aci-rayfin-runner-$stamp"
+        $paramsPath = Join-Path (Split-Path -Parent (Get-RayfinStatePath)) 'runner.parameters.json'
+        @{
+            '$schema'      = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
+            contentVersion = '1.0.0.0'
+            parameters     = @{
+                name        = @{ value = $name }
+                location    = @{ value = $Settings.location }
+                tags        = @{ value = (Get-RayfinTags -Settings $Settings) }
+                identityId  = @{ value = $State.identities.runner.id }
+                subnetId    = @{ value = $infra.network.subnetIds.runner }
+                files       = @{ value = $files }
+                environment = @{ value = $environment }
+            }
+        } | ConvertTo-Json -Depth 10 | Set-Content -Path $paramsPath -Encoding utf8NoBOM
 
-    $parsed = 0
-    foreach ($line in ($logs -split "`n")) {
-        if ($line -match '^RESULT\|([^|]+)\|(PASS|FAIL|SKIP|INFO)\|(.*)$') {
-            $path = if ($Matches[1] -like 'AGENT-*') { 'foundry-agent' } else { 'private-vnet' }
-            Add-Result -Id $Matches[1] -Status $Matches[2] -Detail $Matches[3].Trim() -Path $path
-            $parsed++
+        Write-Info "Starting $name in snet-runner"
+        try {
+            Invoke-AzJson -Arguments @(
+                'deployment', 'group', 'create', '--resource-group', $rg, '--name', "rayfin-runner-$stamp",
+                '--template-file', (Join-Path $repoRoot 'infra/runner/aci-runner.bicep'), '--parameters', "@$paramsPath"
+            ) | Out-Null
         }
-    }
-    if ($parsed -eq 0) {
-        Add-Result -Id 'VNET-00-runner' -Status 'FAIL' -Detail "No results parsed; container state $($current.state). See $logPath" -Path 'private-vnet'
-    }
-    if ($current.state -ne 'Terminated') {
-        Add-Result -Id 'VNET-00-runner-timeout' -Status 'FAIL' -Detail 'Runner didn''t finish within 25 minutes' -Path 'private-vnet'
-    }
+        finally {
+            Remove-Item -Path $paramsPath -Force -ErrorAction SilentlyContinue
+        }
 
-    if (-not $Keep) {
-        Invoke-AzCli -Arguments @('container', 'delete', '--resource-group', $rg, '--name', $name, '--yes') -AllowFailure | Out-Null
+        $deadline = (Get-Date).AddMinutes(25)
+        do {
+            Start-Sleep -Seconds 20
+            $container = Invoke-AzJson -Arguments @('container', 'show', '--resource-group', $rg, '--name', $name)
+            $current = $container.containers[0].instanceView.currentState
+            Write-Info "Runner state: $($current.state) $($current.detailStatus)"
+        } while ($current.state -ne 'Terminated' -and (Get-Date) -lt $deadline)
+
+        $logs = Invoke-AzCli -Arguments @('container', 'logs', '--resource-group', $rg, '--name', $name)
+        $logPath = Join-Path $resultsDir "runner-$stamp.log"
+        $logs | Set-Content -Path $logPath -Encoding utf8NoBOM
+        Write-Info "Runner log: $logPath"
+        if (-not $Keep) {
+            Invoke-AzCli -Arguments @('container', 'delete', '--resource-group', $rg, '--name', $name, '--yes') -AllowFailure | Out-Null
+        }
+
+        $runnerResults = @(foreach ($line in ($logs -split "`n")) {
+                if ($line -match '^RESULT\|([^|]+)\|(PASS|FAIL|SKIP|INFO)\|(.*)$') {
+                    [pscustomobject]@{ Id = $Matches[1]; Status = $Matches[2]; Detail = $Matches[3].Trim() }
+                }
+            })
+        $dnsFailed = @($runnerResults | Where-Object { $_.Id -eq 'VNET-00-runner-dns' -and $_.Status -eq 'FAIL' }).Count -gt 0
+        if ($dnsFailed -and $attempt -lt $maxAttempts) {
+            Write-Info "DNS didn't work in $name; retrying in a new container group"
+            continue
+        }
+
+        foreach ($r in $runnerResults) {
+            $path = if ($r.Id -like 'AGENT-*') { 'foundry-agent' } else { 'private-vnet' }
+            Add-Result -Id $r.Id -Status $r.Status -Detail $r.Detail -Path $path
+        }
+        if ($runnerResults.Count -eq 0) {
+            Add-Result -Id 'VNET-00-runner' -Status 'FAIL' -Detail "No results parsed; container state $($current.state). See $logPath" -Path 'private-vnet'
+        }
+        if ($current.state -ne 'Terminated') {
+            Add-Result -Id 'VNET-00-runner-timeout' -Status 'FAIL' -Detail 'Runner didn''t finish within 25 minutes' -Path 'private-vnet'
+        }
+        break
     }
 }
 

@@ -17,6 +17,10 @@
  */
 
 export type AppFunctionsSchema = {
+  ensureBridgeServer: {
+    input: Record<string, never>;
+    output: { [k: string]: unknown };
+  };
   startFoundryBridge: {
     input: { prompt: string };
     output: { [k: string]: unknown };

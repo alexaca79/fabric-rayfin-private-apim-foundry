@@ -55,3 +55,14 @@ jobs:
 
       - name: Python syntax
         run: python3 -m py_compile tests/runner/vnet_tests.py src/agent/agent_test.py
+
+      - name: Notebook syntax
+        run: |
+          python3 - <<'EOF'
+          import ast, json, pathlib
+          for path in sorted(pathlib.Path("src/fabric-bridge").glob("*.ipynb")):
+              notebook = json.loads(path.read_text())
+              code = "\n".join("".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code")
+              ast.parse(code, filename=str(path))
+              print(f"{path}: ok")
+          EOF

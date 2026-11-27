@@ -12,8 +12,10 @@
       1. Creates (or reuses) the bridge workspace on the configured capacity and a lakehouse for results.
       2. Creates an MPE to the APIM gateway (REST API only; the portal doesn't support APIM targets) with the APIM
          host as its FQDN, approves the pending connection on APIM, and waits for it to be usable.
-      3. Creates (or updates) the PySpark bridge notebook from src/fabric-bridge/rayfin_foundry_bridge.ipynb.
-      4. Optionally runs the notebook once to prove Fabric -> MPE -> APIM -> Foundry works.
+      3. Creates (or updates) the PySpark bridge notebook from src/fabric-bridge/rayfin_foundry_bridge.ipynb (one
+         notebook run per request) and the Python warm bridge server notebook from
+         src/fabric-bridge/rayfin_foundry_bridge_server.ipynb (always on while in use, reads the app SQL database).
+      4. Optionally runs the one-shot notebook once to prove Fabric -> MPE -> APIM -> Foundry works.
     The bridge workspace keeps public inbound access, because the Rayfin function calls the Fabric REST API publicly.
 .PARAMETER SmokeTest
     Runs the notebook once and verifies the answer and the gateway evidence.
@@ -65,13 +67,20 @@ function Get-OrCreateItem {
 
 function Get-NotebookDefinition {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$WorkspaceId, [Parameter(Mandatory)][string]$LakehouseId, [Parameter(Mandatory)][string]$LakehouseName)
-    $notebook = Get-Content -Raw -Path (Join-Path (Get-RayfinRepoRoot) 'src/fabric-bridge/rayfin_foundry_bridge.ipynb') | ConvertFrom-Json -AsHashtable
-    $notebook.metadata.dependencies = @{
-        lakehouse = @{
-            default_lakehouse              = $LakehouseId
-            default_lakehouse_name         = $LakehouseName
-            default_lakehouse_workspace_id = $WorkspaceId
+    param(
+        [Parameter(Mandatory)][string]$FileName,
+        [string]$WorkspaceId,
+        [string]$LakehouseId,
+        [string]$LakehouseName
+    )
+    $notebook = Get-Content -Raw -Path (Join-Path (Get-RayfinRepoRoot) "src/fabric-bridge/$FileName") | ConvertFrom-Json -AsHashtable
+    if ($LakehouseId) {
+        $notebook.metadata.dependencies = @{
+            lakehouse = @{
+                default_lakehouse              = $LakehouseId
+                default_lakehouse_name         = $LakehouseName
+                default_lakehouse_workspace_id = $WorkspaceId
+            }
         }
     }
     $json = $notebook | ConvertTo-Json -Depth 30
@@ -93,8 +102,9 @@ function Approve-ApimPrivateEndpointConnection {
     $deadline = (Get-Date).AddMinutes(20)
     while ((Get-Date) -lt $deadline) {
         $connections = @(Invoke-AzJson -Arguments @('network', 'private-endpoint-connection', 'list', '--id', $ApimId))
-        $approved = $connections | Where-Object { $_.properties.privateLinkServiceConnectionState.status -eq 'Approved' -and $_.properties.privateLinkServiceConnectionState.description -eq $RequestMessage }
-        if ($approved) { Write-Ok "APIM private endpoint connection $($approved[0].name) is approved"; return $approved[0] }
+        # Wrap in @() so a single (hashtable) match is still indexed as an array element.
+        $approved = @($connections | Where-Object { $_.properties.privateLinkServiceConnectionState.status -eq 'Approved' -and $_.properties.privateLinkServiceConnectionState.description -eq $RequestMessage })
+        if ($approved.Count -gt 0) { Write-Ok "APIM private endpoint connection $($approved[0].name) is approved"; return $approved[0] }
         $pending = $connections | Where-Object { $_.properties.privateLinkServiceConnectionState.status -eq 'Pending' } | Select-Object -First 1
         if ($pending) {
             Invoke-AzJson -Arguments @(
@@ -174,7 +184,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Write-Ok "Managed private endpoint approved and provisioned"
 
         Write-Step 'Creating the bridge notebook'
-        $definition = Get-NotebookDefinition -WorkspaceId $workspaceId -LakehouseId $lakehouse.id -LakehouseName $settings.bridge.lakehouseName
+        $definition = Get-NotebookDefinition -FileName 'rayfin_foundry_bridge.ipynb' -WorkspaceId $workspaceId -LakehouseId $lakehouse.id -LakehouseName $settings.bridge.lakehouseName
         $notebookResult = Get-OrCreateItem -WorkspaceId $workspaceId -Collection 'notebooks' -Name $settings.bridge.notebookName -Body @{
             displayName = $settings.bridge.notebookName
             description = 'Calls the private APIM Foundry gateway through the managed private endpoint for the Rayfin app.'
@@ -186,6 +196,19 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Ok 'Updated the notebook definition'
         }
 
+        Write-Step 'Creating the warm bridge server notebook (Python)'
+        $serverDefinition = Get-NotebookDefinition -FileName 'rayfin_foundry_bridge_server.ipynb'
+        $serverResult = Get-OrCreateItem -WorkspaceId $workspaceId -Collection 'notebooks' -Name $settings.bridge.serverNotebookName -Body @{
+            displayName = $settings.bridge.serverNotebookName
+            description = 'Always-on bridge: claims prompts from the Rayfin app SQL database and calls the private APIM Foundry gateway.'
+            definition  = $serverDefinition
+        }
+        $serverNotebook = $serverResult.item
+        if (-not $serverResult.created) {
+            Invoke-FabricRequest -Method POST -Path "workspaces/$workspaceId/notebooks/$($serverNotebook.id)/updateDefinition" -Body @{ definition = $serverDefinition } | Out-Null
+            Write-Ok 'Updated the server notebook definition'
+        }
+
         $bridge = @{
             workspaceId                = $workspaceId
             workspaceName              = $settings.bridge.workspaceName
@@ -193,6 +216,8 @@ if ($MyInvocation.InvocationName -ne '.') {
             lakehouseName              = $settings.bridge.lakehouseName
             notebookId                 = $notebook.id
             notebookName               = $settings.bridge.notebookName
+            serverNotebookId           = $serverNotebook.id
+            serverNotebookName         = $settings.bridge.serverNotebookName
             managedPrivateEndpointId   = $mpe.id
             managedPrivateEndpointName = $mpeName
             apimConnectionName         = $connection.name

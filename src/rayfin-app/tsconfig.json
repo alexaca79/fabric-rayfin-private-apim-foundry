@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Decorators"],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
@@ -10,5 +10,5 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "rayfin/functions/src/types.ts"]
+  "include": ["src", "rayfin/functions/src/types.ts", "rayfin/data"]
 }

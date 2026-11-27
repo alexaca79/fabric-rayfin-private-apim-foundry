@@ -25,17 +25,20 @@
     <main>
       <h1>Rayfin private Foundry bridge</h1>
       <p class="lead">
-        Rayfin functions can't reach private endpoints, so this app runs a Fabric notebook that calls the private APIM
-        gateway through a managed private endpoint. APIM then calls Foundry through Foundry's private endpoint.
+        Rayfin functions can't reach private endpoints. This app writes each prompt straight to its own SQL database;
+        an always-on Fabric notebook in the workspace managed virtual network answers it through the private APIM
+        gateway, which calls Foundry through Foundry's private endpoint.
       </p>
       <section>
         <div id="auth-status" class="status">Connecting to Fabric…</div>
         <button id="sign-in" hidden>Sign in with Fabric</button>
       </section>
       <section>
+        <div id="bridge-status" class="status"></div>
         <label for="prompt"><strong>Prompt</strong></label>
         <textarea id="prompt">In one sentence, explain why a private endpoint keeps API traffic off the public internet.</textarea>
-        <button id="ask" disabled>Ask Foundry through the private bridge</button>
+        <button id="ask" disabled>Ask through the warm bridge (SQL)</button>
+        <button id="ask-notebook" class="secondary" disabled>Ask with one notebook run per request</button>
         <button id="probe" class="secondary" disabled>Try a direct call to APIM (expected to fail)</button>
         <div id="run-status" class="status"></div>
         <pre id="output" hidden></pre>

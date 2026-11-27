@@ -33,6 +33,10 @@
     "lakehouseName": "lh_rayfin_bridge",
     "notebookName": "nb_rayfin_foundry_bridge",
     "managedPrivateEndpointName": "mpe-apim-foundry-gateway",
-    "rayfinItemName": "rayfin-apim-foundry-bridge"
+    "rayfinItemName": "rayfin-apim-foundry-bridge",
+    "serverNotebookName": "nb_rayfin_foundry_bridge_server",
+    "serverIdleExitMinutes": 15,
+    "serverMaxMinutes": 1440,
+    "serverMaxWorkers": 4
   }
 }
